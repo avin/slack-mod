@@ -2,20 +2,21 @@ package main
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 )
 
-func loadInjectionAsset(name string) ([]byte, error) {
+// findInjectionAsset returns the path of injection/<name> next to the executable
+// or in the working directory.
+func findInjectionAsset(name string) (string, error) {
 	for _, dir := range injectionDirs() {
 		candidate := filepath.Join(dir, "injection", name)
 		if fileExists(candidate) {
-			return ioutil.ReadFile(candidate)
+			return candidate, nil
 		}
 	}
 
-	return nil, fmt.Errorf("injection asset %s not found", name)
+	return "", fmt.Errorf("injection asset %s not found", name)
 }
 
 func injectionDirs() []string {

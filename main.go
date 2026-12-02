@@ -1,22 +1,19 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
-	"io/ioutil"
+	"log"
 	"net"
 	"net/http"
-	"strings"
 	"time"
-
-	"github.com/gorilla/websocket"
 )
 
 const (
-	retryInterval = 1 * time.Second // Интервал между повторными попытками
-	maxRetries    = 30              // Максимальное количество повторных попыток
+	retryInterval = 1 * time.Second // Delay between attempts to reach Slack's debugging endpoint
+	maxRetries    = 30              // Attempts before giving up
 )
 
 func allocateDebuggingPort() (int, error) {
@@ -34,143 +31,72 @@ func allocateDebuggingPort() (int, error) {
 	return addr.Port, nil
 }
 
-type Injector struct {
-	script string
-	style  string
-}
-
-func NewInjector() (*Injector, error) {
-	script, style, err := readInjection()
-	if err != nil {
-		return nil, err
-	}
-
-	return &Injector{
-		script: script,
-		style:  style,
-	}, nil
-}
-
-func (i *Injector) Inject(ws *websocket.Conn) error {
-	if err := ws.WriteJSON(map[string]interface{}{
-		"id":     1,
-		"method": "Runtime.evaluate",
-		"params": map[string]interface{}{"expression": i.script},
-	}); err != nil {
-		return err
-	}
-
-	encodedStyle := base64.StdEncoding.EncodeToString([]byte(i.style))
-
-	styleInjection := fmt.Sprintf(`document.body.appendChild(document.createElement('style')).textContent = atob('%s')`, encodedStyle)
-
-	return ws.WriteJSON(map[string]interface{}{
-		"id":     2,
-		"method": "Runtime.evaluate",
-		"params": map[string]interface{}{"expression": styleInjection},
-	})
-}
-
-func getWebSocketUrl(port int) (string, error) {
-	resp, err := http.Get(fmt.Sprintf("http://localhost:%d/json/list", port))
+// getBrowserWebSocketURL returns the browser-level DevTools endpoint, which sees every window.
+func getBrowserWebSocketURL(port int) (string, error) {
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", port))
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
-	body, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
+	var data struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		return "", err
 	}
-
-	var data []map[string]interface{}
-	if err := json.Unmarshal(body, &data); err != nil {
-		return "", err
+	if data.WebSocketDebuggerURL == "" {
+		return "", errors.New("no browser WebSocket URL")
 	}
-
-	for _, item := range data {
-		title, ok := item["title"].(string)
-		if ok && strings.HasSuffix(title, "Slack") {
-			webSocketDebuggerUrl, ok := item["webSocketDebuggerUrl"].(string)
-			if ok {
-				return webSocketDebuggerUrl, nil
-			}
-		}
-	}
-
-	return "", errors.New("no WebSocket URL found for Slack")
+	return data.WebSocketDebuggerURL, nil
 }
 
-func createWebSocketConnection(url string, onOpen func(ws *websocket.Conn)) (*websocket.Conn, error) {
-	c, _, err := websocket.DefaultDialer.Dial(url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	onOpen(c)
-
-	return c, nil
-}
-
-func readInjection() (string, string, error) {
-	scriptBytes, err := loadInjectionAsset("script.js")
-	if err != nil {
-		return "", "", err
-	}
-
-	styleBytes, err := loadInjectionAsset("style.css")
-	if err != nil {
-		return "", "", err
-	}
-
-	return string(scriptBytes), string(styleBytes), nil
-}
-
-func waitForWebSocketUrl(port int) (string, error) {
+func waitForBrowserWebSocketURL(port int) (string, error) {
+	var lastErr error
 	for retries := 0; retries < maxRetries; retries++ {
-		wsUrl, err := getWebSocketUrl(port)
-		if err == nil && wsUrl != "" {
-			return wsUrl, nil // URL найден, возвращаем его
+		url, err := getBrowserWebSocketURL(port)
+		if err == nil {
+			return url, nil
 		}
-
-		// Если URL не найден или произошла ошибка, ждем и повторяем попытку
+		lastErr = err
 		time.Sleep(retryInterval)
 	}
-	return "", errors.New("failed to get WebSocket URL after retrying")
+	return "", fmt.Errorf("failed to reach Slack's debugging endpoint: %w", lastErr)
 }
 
 func main() {
-	injector, err := NewInjector()
+	attachPort := flag.Int("attach", 0, "attach to a Slack already started with --remote-debugging-port=`PORT` instead of launching it")
+	flag.Parse()
+
+	files, err := loadInjectionFiles()
 	if err != nil {
-		fmt.Println("Error initializing injector:", err)
-		return
+		log.Fatalln("Error loading injection files:", err)
 	}
 
-	port, err := allocateDebuggingPort()
-	if err != nil {
-		fmt.Println("Error allocating debugging port:", err)
-		return
-	}
-
-	if err := launchSlack(port); err != nil {
-		fmt.Println("Error launching Slack:", err)
-		return
-	}
-
-	wsUrl, err := waitForWebSocketUrl(port)
-	if err != nil {
-		fmt.Println("Error getting WebSocket URL:", err)
-		return
-	}
-
-	conn, err := createWebSocketConnection(wsUrl, func(ws *websocket.Conn) {
-		if err := injector.Inject(ws); err != nil {
-			fmt.Println("Error injecting:", err)
+	port := *attachPort
+	if port == 0 {
+		port, err = allocateDebuggingPort()
+		if err != nil {
+			log.Fatalln("Error allocating debugging port:", err)
 		}
-	})
-	if err != nil {
-		fmt.Println("Error creating WebSocket connection:", err)
-		return
+		if err := launchSlack(port); err != nil {
+			log.Fatalln("Error launching Slack:", err)
+		}
 	}
-	defer conn.Close()
+
+	wsURL, err := waitForBrowserWebSocketURL(port)
+	if err != nil {
+		log.Fatalln("Error getting WebSocket URL:", err)
+	}
+
+	client, err := dialCDP(wsURL)
+	if err != nil {
+		log.Fatalln("Error connecting to Slack:", err)
+	}
+	defer client.Close()
+
+	// Stays running while Slack is open to inject into new windows and reloads.
+	if err := NewInjector(client, files).Run(); err != nil {
+		log.Fatalln("Error injecting:", err)
+	}
 }
